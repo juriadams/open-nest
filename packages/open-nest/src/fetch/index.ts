@@ -85,6 +85,15 @@ export class FetchAdapter extends AbstractHttpAdapter<
   private rawBody = false;
   private shuttingDown = false;
   private parsersReady = false;
+  private readonly clientIps = new WeakMap<Request, string>();
+
+  /**
+   * Socket address for this request. A shared resolver would race when two
+   * requests are in flight, so the address is stored on the request itself.
+   */
+  setClientIp(request: Request, ip: string | undefined): void {
+    if (ip) this.clientIps.set(request, ip);
+  }
 
   constructor() {
     super(new Router());
@@ -105,8 +114,10 @@ export class FetchAdapter extends AbstractHttpAdapter<
     }
 
     const socket = new FetchSocket();
-    const req = new ExpressRequest(input, socket);
+    const req = new ExpressRequest(input, socket, this.clientIps.get(input));
     const res = new ExpressResponse(socket, req);
+
+    res.method = req.method;
 
     const onAbort = () => {
       socket.close();
@@ -255,7 +266,7 @@ export class FetchAdapter extends AbstractHttpAdapter<
     return response.headersSent;
   }
 
-  getHeader(response: FetchResponse, name: string): string | null {
+  getHeader(response: FetchResponse, name: string): string | string[] | null {
     return response.getHeader(name);
   }
 

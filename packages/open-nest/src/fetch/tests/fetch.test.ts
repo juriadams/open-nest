@@ -8,6 +8,7 @@ import {
   Get,
   HttpCode,
   Module,
+  Param,
   Post,
   Redirect,
   Sse,
@@ -48,6 +49,17 @@ class TestController {
   @Get("file")
   file() {
     return new StreamableFile(fileStream);
+  }
+
+  @Get("objects/:key/contents")
+  object(@Param("key") key: string) {
+    const body = Buffer.from("pdf-bytes");
+
+    return new StreamableFile(body, {
+      type: "application/pdf",
+      disposition: `inline; filename="${key}"`,
+      length: body.length,
+    });
   }
 
   @Sse("events")
@@ -283,6 +295,34 @@ describe("fetch", () => {
     expect(hit.status).toBe(200);
     expect(await hit.json()).toEqual({ version: 2 });
     expect(miss.status).toBe(404);
+  });
+
+  test("StreamableFile sends the body, type, and filename", async () => {
+    const res = await fetch(
+      new Request("http://localhost/objects/report.pdf/contents"),
+    );
+    const encoded = await fetch(
+      new Request("http://localhost/objects/a%2Fb/contents"),
+    );
+    const slash = await fetch(
+      new Request("http://localhost/objects/a/b/contents"),
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("application/pdf");
+    expect(res.headers.get("content-disposition")).toBe(
+      'inline; filename="report.pdf"',
+    );
+    expect(res.headers.get("content-length")).toBe("9");
+    expect(await res.text()).toBe("pdf-bytes");
+
+    expect(encoded.status).toBe(200);
+    expect(encoded.headers.get("content-disposition")).toBe(
+      'inline; filename="a/b"',
+    );
+    await encoded.arrayBuffer();
+
+    expect(slash.status).toBe(404);
   });
 
   test("StreamableFile yields before the source finishes", async () => {

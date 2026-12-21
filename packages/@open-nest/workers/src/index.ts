@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   createFetcher,
+  FetchAdapter,
   type CreateHandlerOptions,
   type Fetcher,
 } from "open-nest";
@@ -55,16 +56,43 @@ export interface WorkerFetcher<Env> {
  * `createFetcher` whose handler also receives Worker bindings and `ctx`.
  * `workerContext()` reads them for the duration of the request.
  */
+export interface CreateWorkerFetcherOptions extends CreateHandlerOptions {
+  /**
+   * Max request body in bytes. A larger `Content-Length` is rejected with 413
+   * before the handler runs.
+   */
+  maxRequestBodySize?: number;
+}
+
 export function createWorkerFetcher<Env>(
-  options: CreateHandlerOptions,
+  options: CreateWorkerFetcherOptions,
 ): WorkerFetcher<Env> {
-  const fetcher = createFetcher(options);
+  const { maxRequestBodySize, ...handlerOptions } = options;
+  const adapter = new FetchAdapter();
+  const fetcher = createFetcher(handlerOptions, adapter);
 
   const handler = (async (
     request: Request,
     env: Env,
     ctx: WorkerExecutionContext,
-  ) => storage.run({ env, ctx }, () => fetcher(request))) as WorkerFetcher<Env>;
+  ) => {
+    const length = request.headers.get("content-length");
+
+    if (
+      maxRequestBodySize != null &&
+      length != null &&
+      Number(length) > maxRequestBodySize
+    ) {
+      return new Response(null, { status: 413 });
+    }
+
+    adapter.setClientIp(
+      request,
+      request.headers.get("cf-connecting-ip") ?? undefined,
+    );
+
+    return storage.run({ env, ctx }, () => fetcher(request));
+  }) as WorkerFetcher<Env>;
 
   handler.app = () => fetcher.app();
   handler.close = () => fetcher.close();

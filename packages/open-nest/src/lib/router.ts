@@ -31,6 +31,15 @@ function normalizeMount(path: string): string {
 
   if (!source.startsWith("/")) source = `/${source}`;
 
+  if (
+    source === "/*" ||
+    source === "/*/" ||
+    source === "/(.*)" ||
+    source === "/(.*)/"
+  ) {
+    return "/";
+  }
+
   if (source.length > 1 && source.endsWith("/")) source = source.slice(0, -1);
 
   return source;
@@ -48,6 +57,20 @@ export function compile(
   let source = path.endsWith("$") ? path.slice(0, -1) : path;
 
   if (!source.startsWith("/")) source = `/${source}`;
+
+  // Nest registers global middleware as `/*` (also `*`, `/*/`, `(.*)`).
+  // That mount is every path. Named splats (`*name`, `{*name}`) stay as they are.
+  if (
+    source === "/*" ||
+    source === "/*/" ||
+    source === "/(.*)" ||
+    source === "/(.*)/"
+  ) {
+    source = "/";
+  }
+
+  // Nest optional groups: `ordersFile{/:shopId}` is `/ordersFile` or `/ordersFile/:shopId`.
+  source = source.replace(/\{(\/:[A-Za-z_][A-Za-z0-9_]*)\}/g, "$1?");
 
   if (/[()+]/.test(source) || /(?:^|\/)\*(?![A-Za-z_{])/.test(source)) {
     throw new TypeError(
@@ -87,7 +110,7 @@ export function compile(
   if (source === "/") pattern = exact ? "^/?$" : "^/.*$";
   else pattern += exact ? "/?$" : "(?:/.*)?$";
 
-  const re = new RegExp(pattern);
+  const re = new RegExp(pattern, "i");
 
   return (pathname) => {
     const found = re.exec(pathname);
@@ -97,7 +120,13 @@ export function compile(
     const params: Record<string, string> = {};
 
     for (const [key, value] of Object.entries(found.groups ?? {})) {
-      if (value != null) params[key] = value;
+      if (value == null) continue;
+
+      try {
+        params[key] = decodeURIComponent(value);
+      } catch {
+        return null;
+      }
     }
 
     return params;
@@ -250,8 +279,13 @@ export class Router {
 
       if (layer.error) return dispatch(index + 1);
 
-      if (layer.method && layer.method !== req.method)
+      if (
+        layer.method &&
+        layer.method !== req.method &&
+        !(req.method === "HEAD" && layer.method === "GET")
+      ) {
         return dispatch(index + 1);
+      }
 
       const params = layer.match(req.path);
 

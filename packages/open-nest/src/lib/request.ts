@@ -54,6 +54,7 @@ export interface FetchRequest {
 export function createRequest(
   input: Request,
   socket: FetchSocket,
+  ip?: string,
 ): FetchRequest {
   const url = new URL(input.url);
   const headers: Record<string, string | string[]> = {};
@@ -90,7 +91,7 @@ export function createRequest(
     query,
     params: {},
     body: undefined,
-    ip: forwarded ?? "",
+    ip: ip ?? forwarded ?? "",
     hostname: host.split(":")[0] ?? "",
     socket,
   };

@@ -28,10 +28,10 @@ export class ExpressRequest extends Readable implements FetchRequest {
   private started = false;
   private resumeRead: (() => void) | undefined;
 
-  constructor(input: Request, socket: FetchSocket) {
+  constructor(input: Request, socket: FetchSocket, ip?: string) {
     super();
 
-    const base = createRequest(input, socket);
+    const base = createRequest(input, socket, ip);
 
     this.raw = base.raw;
     this.method = base.method;
@@ -116,12 +116,20 @@ export class ExpressRequest extends Readable implements FetchRequest {
     }
 
     const reader = body.getReader();
+    const onAbort = () => {
+      void reader.cancel().catch(() => {});
+    };
+
+    if (this.raw.signal.aborted) onAbort();
+    else this.raw.signal.addEventListener("abort", onAbort, { once: true });
 
     try {
       for (;;) {
+        if (this.destroyed || this.raw.signal.aborted) break;
+
         const { done, value } = await reader.read();
 
-        if (done) break;
+        if (done || this.destroyed || this.raw.signal.aborted) break;
 
         const chunk = Buffer.from(value);
 
@@ -134,7 +142,11 @@ export class ExpressRequest extends Readable implements FetchRequest {
 
       this.push(null);
     } catch (error) {
-      this.destroy(error instanceof Error ? error : new Error(String(error)));
+      const err = error instanceof Error ? error : new Error(String(error));
+
+      this.once("error", () => {});
+      void reader.cancel().catch(() => {});
+      this.destroy(err);
     }
   }
 }
@@ -189,6 +201,30 @@ export class ExpressResponse extends FetchResponse {
 
     for (const [name, item] of Object.entries(field))
       this.writeHeader(name, item);
+
+    return this;
+  }
+
+  header(
+    field: string | Record<string, string | number | readonly string[]>,
+    value?: string | number | readonly string[],
+  ): this {
+    return this.set(field, value);
+  }
+
+  type(mime: string): this {
+    const types: Record<string, string> = {
+      json: "application/json",
+      html: "text/html",
+      text: "text/plain",
+      png: "image/png",
+      jpeg: "image/jpeg",
+    };
+    const contentType = mime.includes("/")
+      ? mime
+      : (types[mime] ?? "application/octet-stream");
+
+    this.setHeader("content-type", contentType);
 
     return this;
   }

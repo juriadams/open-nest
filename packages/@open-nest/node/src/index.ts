@@ -174,6 +174,17 @@ export interface CreateNodeServerOptions {
    * Forwarded to `NestFactory.create`.
    */
   opts?: NestApplicationOptions;
+
+  /**
+   * Seconds a socket may stay idle. `0` disables the timer.
+   */
+  idleTimeout?: number;
+
+  /**
+   * Max request body in bytes. A larger `Content-Length` is rejected with 413
+   * before the handler runs.
+   */
+  maxRequestBodySize?: number;
 }
 
 export interface NodeServer {
@@ -190,9 +201,12 @@ export async function createNodeServer({
   port,
   configure,
   opts,
+  idleTimeout,
+  maxRequestBodySize,
 }: CreateNodeServerOptions): Promise<NodeServer> {
   const fallback = new NodeWsAdapter();
   const seen = new Set(adapters);
+  const adapter = new NodeAdapter();
   const fetcher = createFetcher(
     {
       module,
@@ -202,7 +216,7 @@ export async function createNodeServer({
         await configure?.(app);
       },
     },
-    new NodeAdapter(),
+    adapter,
   );
 
   await fetcher.app();
@@ -215,7 +229,23 @@ export async function createNodeServer({
   const sockets = new WebSocketServer({ noServer: true });
 
   const server = createServer((req, res) => {
-    void writeFetch(fetcher, req, res);
+    const length = contentLength(req);
+
+    if (
+      maxRequestBodySize != null &&
+      length != null &&
+      length > maxRequestBodySize
+    ) {
+      res.writeHead(413);
+      res.end();
+
+      return;
+    }
+
+    const request = toRequest(req);
+
+    adapter.setClientIp(request, req.socket.remoteAddress);
+    void writeFetch(fetcher, request, res);
   });
 
   server.on("upgrade", (req, socket, head) => {
@@ -256,6 +286,8 @@ export async function createNodeServer({
     });
   });
 
+  if (idleTimeout != null) server.timeout = idleTimeout * 1000;
+
   await new Promise<void>((resolve) => {
     server.listen(port ?? 3000, "127.0.0.1", () => resolve());
   });
@@ -284,13 +316,24 @@ export async function createNodeServer({
   };
 }
 
+function contentLength(req: IncomingMessage): number | undefined {
+  const value = req.headers["content-length"];
+  const raw = Array.isArray(value) ? value[0] : value;
+
+  if (raw == null) return undefined;
+
+  const size = Number(raw);
+
+  return Number.isFinite(size) ? size : undefined;
+}
+
 async function writeFetch(
   fetcher: Fetcher,
-  req: IncomingMessage,
+  request: Request,
   res: ServerResponse,
 ): Promise<void> {
   try {
-    const response = await fetcher(toRequest(req));
+    const response = await fetcher(request);
 
     const headers = Object.fromEntries(response.headers.entries());
 

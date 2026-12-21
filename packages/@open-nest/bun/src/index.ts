@@ -110,6 +110,16 @@ export interface CreateBunServerOptions {
    * Forwarded to `NestFactory.create`.
    */
   opts?: NestApplicationOptions;
+
+  /**
+   * Seconds a request may stay idle before Bun closes it. `0` disables the timer.
+   */
+  idleTimeout?: number;
+
+  /**
+   * Max request body in bytes. Bun rejects anything larger before the handler runs.
+   */
+  maxRequestBodySize?: number;
 }
 
 export interface BunServer {
@@ -126,9 +136,12 @@ export async function createBunServer({
   port,
   configure,
   opts,
+  idleTimeout,
+  maxRequestBodySize,
 }: CreateBunServerOptions): Promise<BunServer> {
   const fallback = new BunWsAdapter();
   const seen = new Set(adapters);
+  const adapter = new BunAdapter();
   const fetcher = createFetcher(
     {
       module,
@@ -138,7 +151,7 @@ export async function createBunServer({
         await configure?.(app);
       },
     },
-    new BunAdapter(),
+    adapter,
   );
 
   await fetcher.app();
@@ -151,7 +164,11 @@ export async function createBunServer({
 
   const server = Bun.serve({
     port: port ?? 3000,
+    ...(idleTimeout != null ? { idleTimeout } : {}),
+    ...(maxRequestBodySize != null ? { maxRequestBodySize } : {}),
     fetch: (request, bun) => {
+      adapter.setClientIp(request, bun.requestIP(request)?.address);
+
       const pathname = new URL(request.url).pathname;
 
       if (

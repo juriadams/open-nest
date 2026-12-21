@@ -4,12 +4,17 @@ import type { FetchSocket } from "@/lib/request";
 export class FetchResponse extends Emitter {
   statusCode = 200;
   headersSent = false;
+  /** Set once headers are committed. `express-session` checks this before writing. */
+  _header?: string;
+  /** Incoming method. `HEAD` commits headers and sends no body. */
+  method?: string;
   writableEnded = false;
   destroyed = false;
   writable = true;
   readonly socket: FetchSocket;
 
   private readonly headers = new Headers();
+  private cookies: string[] = [];
   private controller!: ReadableStreamDefaultController<Uint8Array>;
   private wrote = false;
   private streamClosed = false;
@@ -45,20 +50,53 @@ export class FetchResponse extends Emitter {
     return this.readyPromise;
   }
 
-  setHeader(name: string, value: string): void {
-    this.headers.set(name, value);
+  setHeader(name: string, value: string | readonly string[]): void {
+    if (name.toLowerCase() === "set-cookie") {
+      const next = typeof value === "string" ? [value] : [...value];
+
+      // A later call adds another cookie. `Headers.set` would join them into one.
+      if (this.cookies.length > 0) this.cookies.push(...next);
+      else this.cookies = next;
+
+      this.syncCookies();
+
+      return;
+    }
+
+    this.headers.set(name, String(value));
   }
 
   appendHeader(name: string, value: string): void {
+    if (name.toLowerCase() === "set-cookie") {
+      this.cookies.push(value);
+      this.syncCookies();
+
+      return;
+    }
+
     this.headers.append(name, value);
   }
 
-  getHeader(name: string): string | null {
+  getHeader(name: string): string | string[] | null {
+    if (name.toLowerCase() === "set-cookie") {
+      if (this.cookies.length > 1) return [...this.cookies];
+
+      return this.cookies[0] ?? null;
+    }
+
     return this.headers.get(name);
   }
 
   removeHeader(name: string): void {
+    if (name.toLowerCase() === "set-cookie") this.cookies = [];
+
     this.headers.delete(name);
+  }
+
+  private syncCookies(): void {
+    this.headers.delete("set-cookie");
+
+    for (const cookie of this.cookies) this.headers.append("set-cookie", cookie);
   }
 
   getHeaders(): Record<string, string> {
@@ -80,9 +118,9 @@ export class FetchResponse extends Emitter {
     if (headers) {
       for (const [name, value] of Object.entries(headers)) {
         if (Array.isArray(value)) {
-          for (const item of value) this.headers.append(name, String(item));
+          for (const item of value) this.appendHeader(name, String(item));
         } else {
-          this.headers.set(name, String(value));
+          this.setHeader(name, String(value));
         }
       }
     }
@@ -92,6 +130,14 @@ export class FetchResponse extends Emitter {
 
   flushHeaders(): void {
     this.commit();
+  }
+
+  /**
+   * Express session calls this before the first write. Node's `ServerResponse`
+   * implements it as `writeHead(statusCode)`.
+   */
+  _implicitHeader(): void {
+    this.writeHead(this.statusCode);
   }
 
   write(
@@ -104,13 +150,11 @@ export class FetchResponse extends Emitter {
       encoding = undefined;
     }
 
-    if (this.writableEnded) {
+    if (this.writableEnded || this.destroyed) {
       cb?.();
 
       return false;
     }
-
-    if (!this.headersSent) this.writeHead(this.statusCode);
 
     const bytes =
       chunk instanceof Uint8Array
@@ -118,6 +162,20 @@ export class FetchResponse extends Emitter {
         : new TextEncoder().encode(
             typeof chunk === "string" ? chunk : String(chunk),
           );
+
+    if (this.method === "HEAD") {
+      if (!this.getHeader("content-length")) {
+        this.setHeader("content-length", String(bytes.byteLength));
+      }
+
+      if (!this.headersSent) this.writeHead(this.statusCode);
+
+      cb?.();
+
+      return true;
+    }
+
+    if (!this.headersSent) this.writeHead(this.statusCode);
 
     this.controller.enqueue(bytes);
     this.wrote = true;
@@ -162,7 +220,7 @@ export class FetchResponse extends Emitter {
     this.writable = false;
 
     if (!this.headersSent) this.commit();
-    else if (this.wrote) this.closeStream();
+    else this.closeStream();
 
     this.emit("finish");
     this.emit("close");
@@ -186,10 +244,7 @@ export class FetchResponse extends Emitter {
   }
 
   json(body: unknown): void {
-    if (!this.headers.has("content-type")) {
-      this.setHeader("content-type", "application/json; charset=utf-8");
-    }
-
+    this.setHeader("content-type", "application/json; charset=utf-8");
     this.end(JSON.stringify(body));
   }
 
@@ -198,13 +253,15 @@ export class FetchResponse extends Emitter {
 
     this.destroyed = true;
     this.writable = false;
+    this.writableEnded = true;
     this.socket.close();
 
     if (!this.headersSent) {
       this.headersSent = true;
-      this.writableEnded = true;
       this.closeStream();
       this.resolveReady(new Response(null, { status: 499 }));
+    } else {
+      this.closeStream();
     }
 
     this.emit("close");
@@ -214,6 +271,7 @@ export class FetchResponse extends Emitter {
     if (this.headersSent) return;
 
     this.headersSent = true;
+    this._header = "";
 
     const empty = this.writableEnded && !this.wrote;
 

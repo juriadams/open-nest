@@ -57,6 +57,29 @@ class ExpressController {
     res.send(new Uint8Array([1, 2, 3]));
   }
 
+  @Get("header")
+  header(@Res() res: ExpressResponse) {
+    res.header("X-Test", "1");
+    res.json({});
+  }
+
+  @Get("typed")
+  typed(@Res() res: ExpressResponse) {
+    res.type("text/html");
+    res.send("<p>ok</p>");
+  }
+
+  @Post("slow")
+  slow(@Req() req: ExpressRequest) {
+    return new Promise<{ n: number }>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => resolve({ n: chunks.length }));
+      req.on("error", reject);
+    });
+  }
+
   @Post("upload")
   @UseInterceptors(FileInterceptor("file"))
   upload(
@@ -86,7 +109,7 @@ describe("compatibility", () => {
       });
       app.use(
         (req: ExpressRequest, _res: ExpressResponse, next: () => void) => {
-          if (req.path === "/raw") req._body = true;
+          if (req.path === "/raw" || req.path === "/slow") req._body = true;
 
           next();
         },
@@ -204,6 +227,62 @@ describe("compatibility", () => {
         "http://localhost:3000",
       );
       expect(denied.headers.get("access-control-allow-origin")).toBeNull();
+    });
+
+    test("header and type set response metadata", async () => {
+      const header = await fetch(new Request("http://localhost/header"));
+      const typed = await fetch(new Request("http://localhost/typed"));
+
+      expect(header.headers.get("x-test")).toBe("1");
+      expect(await header.json()).toEqual({});
+      expect(typed.headers.get("content-type")).toBe("text/html");
+      expect(await typed.text()).toBe("<p>ok</p>");
+    });
+
+    test("a client abort is not an unhandled rejection", async () => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (error: unknown) => {
+        unhandled.push(error);
+      };
+
+      process.on("unhandledRejection", onUnhandled);
+
+      const controller = new AbortController();
+      let pulls = 0;
+      const body = new ReadableStream<Uint8Array>({
+        pull(stream) {
+          pulls += 1;
+
+          if (pulls > 2) {
+            stream.close();
+
+            return;
+          }
+
+          stream.enqueue(new Uint8Array([1]));
+        },
+      });
+
+      const pending = fetch(
+        new Request("http://localhost/slow", {
+          method: "POST",
+          body,
+          signal: controller.signal,
+          duplex: "half",
+        }),
+      );
+
+      controller.abort();
+      await Promise.race([
+        pending.then(() => {}),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("abort hung")), 1000),
+        ),
+      ]);
+
+      process.off("unhandledRejection", onUnhandled);
+
+      expect(unhandled).toEqual([]);
     });
 
     test("platform-express FileInterceptor fills req.file", async () => {
